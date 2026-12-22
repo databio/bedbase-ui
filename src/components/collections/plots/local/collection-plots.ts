@@ -226,17 +226,6 @@ function buildChrBarRows(
   return rows;
 }
 
-function buildChrAlias(chromSizes: Record<string, number>): Map<string, string> {
-  const alias = new Map<string, string>();
-  for (const canonical of Object.keys(chromSizes)) {
-    alias.set(canonical, canonical);
-    if (canonical.startsWith('chr')) {
-      alias.set(canonical.slice(3), canonical);
-    }
-  }
-  return alias;
-}
-
 export function chrRegionBarSlot(
   chrCounts: ChrRegionCount[],
   fileNames: string[],
@@ -244,15 +233,7 @@ export function chrRegionBarSlot(
 ): PlotSlot | null {
   if (chrCounts.length === 0 || fileNames.length < 2) return null;
 
-  const chrAlias = chromSizes ? buildChrAlias(chromSizes) : null;
-  const filtered = chrAlias
-    ? chrCounts
-        .map((d) => {
-          const canonical = chrAlias.get(d.chr);
-          return canonical ? { ...d, chr: canonical } : null;
-        })
-        .filter((d): d is ChrRegionCount => d !== null)
-    : chrCounts;
+  const filtered = chromSizes ? chrCounts.filter((d) => d.chr in chromSizes) : chrCounts;
 
   const countRows = buildChrBarRows(filtered, fileNames, (d) => d.count);
   if (countRows.length === 0) return null;

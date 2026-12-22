@@ -3,15 +3,6 @@ import { useFile } from '../../contexts/file-context';
 import { useAnalyzeGenome } from '../../queries/use-analyze-genome';
 import { useRefGenomicDistPlots } from '../analysis/genomicdist-debug';
 import { openReport, downloadReportAssets, type ReportConfig, type GenomeMatch } from './report-export';
-import type { BedAnalysis } from '../../lib/bed-analysis';
-
-// Minimal stub so the hook can be called unconditionally
-const emptyAnalysis: BedAnalysis = {
-  source: 'local',
-  summary: { regions: 0, meanRegionWidth: 0, nucleotides: 0, dataFormat: null, bedCompliance: null },
-  chromosomeStats: [],
-  plots: {},
-};
 
 /**
  * Hook that provides report generation actions.
@@ -19,7 +10,7 @@ const emptyAnalysis: BedAnalysis = {
  */
 export function useFileReport() {
   const fileCtx = useFile();
-  const { plots: refPlots } = useRefGenomicDistPlots(fileCtx.analysis ?? emptyAnalysis);
+  const { plots: refPlots } = useRefGenomicDistPlots(fileCtx.refRegionSet, fileCtx.genome);
 
   // Genome stats for the report bar
   const bedFileData = useMemo(() => {

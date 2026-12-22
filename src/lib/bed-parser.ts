@@ -84,3 +84,25 @@ export async function parseBedFile(
   onProgress?.(1);
   return entries;
 }
+
+/** Parse a BED file in a worker, so the page stays responsive. */
+export function parseBedInWorker(
+  file: File,
+  { onProgress, signal }: { onProgress?: ProgressCallback; signal?: AbortSignal } = {},
+): Promise<BedEntry[]> {
+  signal?.throwIfAborted();
+  const worker = new Worker(new URL('./bed-parser.worker.ts', import.meta.url), { type: 'module' });
+  return new Promise<BedEntry[]>((resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    worker.onerror = () => reject(new Error('Failed to parse BED file'));
+    worker.onmessage = (
+      e: MessageEvent<{ type: string; value?: number; entries?: BedEntry[]; message?: string }>,
+    ) => {
+      const msg = e.data;
+      if (msg.type === 'progress') onProgress?.(msg.value!);
+      else if (msg.type === 'result') resolve(msg.entries!);
+      else reject(new Error(msg.message || 'Failed to parse BED file'));
+    };
+    worker.postMessage({ file });
+  }).finally(() => worker.terminate());
+}

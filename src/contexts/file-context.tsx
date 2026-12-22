@@ -9,8 +9,9 @@ import {
   type ReactNode,
 } from 'react';
 import { RegionSet } from '@databio/gtars';
-import type { BedEntry } from '../lib/bed-parser';
+import { parseBedInWorker } from '../lib/bed-parser';
 import { fromRegionSet, type BedAnalysis } from '../lib/bed-analysis';
+import { bestGenomeMatch, hasOtherNames, isReferenceGenome, toReferenceNames } from '../lib/reference-data';
 import { useAnalyzeGenome } from '../queries/use-analyze-genome';
 import { useApi } from './api-context';
 
@@ -18,6 +19,11 @@ type FileContextValue = {
   bedFile: File | null;
   setBedFile: (file: File | null) => void;
   regionSet: RegionSet | null;
+  /**
+   * The same regions with the sequence names of the reference genome (chr1 instead
+   * of 1). Null until the genome is known, and for genomes without a gene file.
+   */
+  refRegionSet: RegionSet | null;
   parsing: boolean;
   parseProgress: number;
   parseError: string | null;
@@ -40,6 +46,7 @@ const FileContext = createContext<FileContextValue | null>(null);
 export function FileProvider({ children }: { children: ReactNode }) {
   const [bedFile, setBedFileRaw] = useState<File | null>(null);
   const [regionSet, setRegionSet] = useState<RegionSet | null>(null);
+  const [refRegionSet, setRefRegionSet] = useState<RegionSet | null>(null);
   const [parsing, setParsing] = useState(false);
   const [parseProgress, setParseProgress] = useState(0);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -82,16 +89,8 @@ export function FileProvider({ children }: { children: ReactNode }) {
   const { data: genomeStats } = useAnalyzeGenome(bedFileData);
 
   const { genome, genomeTier } = useMemo<{ genome: string | null; genomeTier: number | null }>(() => {
-    if (!genomeStats?.compared_genome) return { genome: null, genomeTier: null };
-    const sorted = [...genomeStats.compared_genome].sort(
-      (a, b) => a.tier_ranking - b.tier_ranking || b.xs - a.xs,
-    );
-    const top = sorted[0];
-    if (!top) return { genome: null, genomeTier: null };
-    const name = top.compared_genome;
-    if (name?.includes('hg38') || name?.includes('GRCh38')) return { genome: 'hg38', genomeTier: top.tier_ranking };
-    if (name?.includes('hg19') || name?.includes('GRCh37')) return { genome: 'hg19', genomeTier: top.tier_ranking };
-    return { genome: name ?? null, genomeTier: top.tier_ranking };
+    const match = bestGenomeMatch(genomeStats?.compared_genome ?? []);
+    return { genome: match?.genome ?? null, genomeTier: match?.tier ?? null };
   }, [genomeStats]);
 
   // --- Auto-fetch UMAP coordinates for hg38 files ---
@@ -143,98 +142,82 @@ export function FileProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
 
     setParsing(true);
+    setAnalysis(null);
     setParseError(null);
     setParseTime(null);
     setParseProgress(0);
 
-    const start = performance.now();
-    const worker = new Worker(
-      new URL('../lib/bed-parser.worker.ts', import.meta.url),
-      { type: 'module' },
-    );
-
-    worker.onmessage = async (e: MessageEvent<{ type: string; value?: number; entries?: BedEntry[]; message?: string }>) => {
-      if (cancelled) return;
-      const msg = e.data;
-
-      if (msg.type === 'progress') {
-        setParseProgress(msg.value!);
-      } else if (msg.type === 'error') {
-        setParseError(msg.message || 'Failed to parse BED file');
+    const run = async () => {
+      const start = performance.now();
+      let rs: RegionSet;
+      try {
+        rs = new RegionSet(await parseBedInWorker(bedFile, { onProgress: setParseProgress, signal }));
+      } catch (err) {
+        if (signal.aborted) return;
+        setParseError(err instanceof Error ? err.message : 'Failed to parse BED file');
         setRegionSet(null);
         setParsing(false);
-        worker.terminate();
-      } else if (msg.type === 'result') {
-        const entries = msg.entries!;
-        try {
-          const rs = new RegionSet(entries);
-          const elapsed = performance.now() - start;
-
-          if (cancelled) {
-            try { (rs as unknown as { free?: () => void }).free?.(); } catch { /* ignore */ }
-            worker.terminate();
-            return;
-          }
-
-          // Free previous RegionSet
-          if (rsRef.current) {
-            try { (rsRef.current as unknown as { free?: () => void }).free?.(); } catch { /* ignore */ }
-          }
-
-          rsRef.current = rs;
-          setRegionSet(rs);
-          setParseTime(elapsed);
-          setParsing(false);
-
-          // Run stepped analysis
-          if (!cancelled) {
-            setAnalyzing(true);
-            setAnalysisProgress(0);
-            try {
-              const result = await fromRegionSet(rs, bedFile, elapsed, (p) => {
-                if (!cancelled) setAnalysisProgress(p);
-              });
-              if (!cancelled) setAnalysis(result);
-            } catch {
-              // Analysis failed — regionSet is still available
-            } finally {
-              if (!cancelled) setAnalyzing(false);
-            }
-          }
-        } catch (err) {
-          if (!cancelled) {
-            setParseError(err instanceof Error ? err.message : 'Failed to parse BED file');
-            setRegionSet(null);
-            setParsing(false);
-          }
-        }
-        worker.terminate();
+        return;
       }
-    };
+      const elapsed = performance.now() - start;
 
-    worker.onerror = () => {
-      if (!cancelled) {
-        setParseError('Failed to parse BED file');
-        setRegionSet(null);
-        setParsing(false);
+      rsRef.current?.free();
+      rsRef.current = rs;
+      setRegionSet(rs);
+      setParseTime(elapsed);
+      setParsing(false);
+
+      // Run stepped analysis
+      setAnalyzing(true);
+      setAnalysisProgress(0);
+      try {
+        setAnalysis(await fromRegionSet(rs, bedFile, elapsed, { onProgress: setAnalysisProgress, signal }));
+      } catch {
+        // Analysis failed — regionSet is still available
       }
-      worker.terminate();
+      if (!signal.aborted) setAnalyzing(false);
     };
+    run();
 
-    worker.postMessage({ file: bedFile });
+    return () => controller.abort();
+  }, [bedFile]);
+
+  // --- Region set for everything that needs genes (runs after genome detection) ---
+  useEffect(() => {
+    if (!bedFile || !regionSet || !analysis || !isReferenceGenome(genome)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let renamed: RegionSet | null = null;
+
+    const run = async () => {
+      const names = analysis.chromosomeStats.map((row) => row.chromosome);
+      if (await hasOtherNames(names, genome)) {
+        // A RegionSet cannot be renamed, so read the file again
+        const entries = await parseBedInWorker(bedFile, { signal });
+        await toReferenceNames(entries, genome);
+        signal.throwIfAborted();
+        renamed = new RegionSet(entries);
+      }
+      if (!signal.aborted) setRefRegionSet(renamed ?? regionSet);
+    };
+    run().catch(() => {
+      // The plots that need genes do not appear
+    });
 
     return () => {
-      cancelled = true;
-      worker.terminate();
+      controller.abort();
+      setRefRegionSet(null);
+      renamed?.free();
     };
-  }, [bedFile]);
+  }, [bedFile, regionSet, analysis, genome]);
 
   return (
     <FileContext.Provider
-      value={{ bedFile, setBedFile, regionSet, parsing, parseProgress, parseError, parseTime, analysis, analyzing, analysisProgress, umapCoordinates, setUmapCoordinates, fileLocked, lockFileSwitch, unlockFileSwitch, genome, genomeTier }}
+      value={{ bedFile, setBedFile, regionSet, refRegionSet, parsing, parseProgress, parseError, parseTime, analysis, analyzing, analysisProgress, umapCoordinates, setUmapCoordinates, fileLocked, lockFileSwitch, unlockFileSwitch, genome, genomeTier }}
     >
       {children}
     </FileContext.Provider>

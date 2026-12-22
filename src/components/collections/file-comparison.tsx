@@ -2,7 +2,7 @@ import { useReducer, useEffect, useRef, useCallback, useMemo, useState } from 'r
 import { AlertTriangle, GitCompareArrows, ArrowRight } from 'lucide-react';
 import { Breadcrumb } from '../shared/breadcrumb';
 import { toast } from 'sonner';
-import { RegionSet, type ChromosomeStatistics } from '@databio/gtars';
+import { calcPartitions, RegionSet, type ChromosomeStatistics } from '@databio/gtars';
 import { useTab } from '../../contexts/tab-context';
 import { useFileSet } from '../../contexts/fileset-context';
 import { useFile } from '../../contexts/file-context';
@@ -17,7 +17,7 @@ import {
   type PerFileGenomeResult,
   type TssHistPoint,
 } from '../../lib/multi-file-analysis';
-import { loadRefBase, loadRefGeneModel, columnsToTuples, columnsToStrandedTuples } from '../../lib/reference-data';
+import { bestGenomeMatch, chromSizesFor, hasOtherNames, isReferenceGenome, loadGenes, toReferenceNames } from '../../lib/reference-data';
 import { PlotGallery } from '../analysis/plot-gallery';
 import { GenomeCompatModal } from '../analysis/genome-compat-modal';
 import {
@@ -34,16 +34,6 @@ import type { components } from '../../bedbase-types';
 type RefGenValidReturnModel = components['schemas']['RefGenValidReturnModel'];
 
 export const MAX_FILES = 15;
-
-/**
- * Normalize genome names from the API to the ref data names we have locally (hg38, hg19).
- */
-function normalizeGenomeName(name: string): string {
-  const lower = name.toLowerCase();
-  if (lower.includes('hg38') || lower.includes('grch38')) return 'hg38';
-  if (lower.includes('hg19') || lower.includes('grch37')) return 'hg19';
-  return name;
-}
 
 /**
  * Given per-file genome results, determine the majority genome.
@@ -151,7 +141,6 @@ export function FileComparison() {
   const { api } = useApi();
   const [state, dispatch] = useReducer(reducer, initialState);
   const regionSetsRef = useRef<RegionSet[]>([]);
-  const chromSizesRef = useRef<Record<string, number>>({});
   const parsedFilesRef = useRef<Map<string, File>>(new Map());
   const cancelledRef = useRef(false);
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
@@ -226,52 +215,42 @@ export function FileComparison() {
 
       // Build per-file genome results
       const perFileGenome: PerFileGenomeResult[] = genomeSettled.map((result, i) => {
-        if (result.status === 'fulfilled' && result.value.compared_genome?.length > 0) {
-          const sorted = [...result.value.compared_genome].sort(
-            (a, b) => a.tier_ranking - b.tier_ranking || b.xs - a.xs
-          );
-          const top = sorted[0];
-          return {
-            fileName: fileNames[i],
-            genome: normalizeGenomeName(top.compared_genome ?? top.provided_genome),
-            tier: top.tier_ranking,
-            raw: result.value,
-          };
-        }
+        const match = result.status === 'fulfilled' && bestGenomeMatch(result.value.compared_genome ?? []);
+        if (match) return { fileName: fileNames[i], ...match, raw: result.value };
         return { fileName: fileNames[i], genome: null, tier: null, raw: null };
       });
 
       setGenomeResults(perFileGenome);
+
+      // Files may name the same chromosome chr1, 1 or NC_000001.11. Give them all
+      // the names of the reference genome, each from the table of its own genome.
+      for (let i = 0; i < files.length; i++) {
+        const { genome } = perFileGenome[i];
+        if (!isReferenceGenome(genome)) continue;
+        if (!(await hasOtherNames(Object.keys(bedFileDataList[i]), genome))) continue;
+        await toReferenceNames(allEntries[i], genome);
+        regionSets[i].free();
+        regionSets[i] = new RegionSet(allEntries[i]);
+      }
 
       // Determine majority genome
       const { genome: majority, defaulted } = detectMajorityGenome(perFileGenome);
       setMajorityGenome(majority);
       setGenomeDefaulted(defaulted);
 
-      // Load reference chromSizes using detected majority genome
-      let chromSizes: Record<string, number> = {};
-      try {
-        const ref = await loadRefBase(majority);
-        chromSizes = ref.chromSizes;
-      } catch {
-        // If detected genome has no local ref data, fall back to hg38
-        if (majority !== 'hg38') {
-          try {
-            const ref = await loadRefBase('hg38');
-            chromSizes = ref.chromSizes;
-            setMajorityGenome('hg38');
-            setGenomeDefaulted(true);
-          } catch { /* proceed without — bins will be empty */ }
-        }
+      // Chromosome sizes of the detected majority genome
+      let chromSizes = chromSizesFor(majority);
+      if (!chromSizes) {
+        // No gene file for this genome, fall back to hg38
+        chromSizes = chromSizesFor('hg38')!;
+        setMajorityGenome('hg38');
+        setGenomeDefaulted(true);
       }
-      chromSizesRef.current = chromSizes;
 
       // Bin entries by absolute genomic position
       const positionalBins: PositionalBin[] = [];
-      if (Object.keys(chromSizes).length > 0) {
-        for (let i = 0; i < allEntries.length; i++) {
-          positionalBins.push(...binByAbsolutePosition(allEntries[i], fileNames[i], chromSizes));
-        }
+      for (let i = 0; i < allEntries.length; i++) {
+        positionalBins.push(...binByAbsolutePosition(allEntries[i], fileNames[i], chromSizes));
       }
 
       // Store refs for cleanup
@@ -289,14 +268,9 @@ export function FileComparison() {
       const TSS_BINS = 100;
       const TSS_BIN_W = (2 * TSS_RANGE) / TSS_BINS;
       let tssHist: TssHistPoint[] | null = null;
-      if (Object.keys(chromSizes).length > 0) {
+      if (isReferenceGenome(majority)) {
         try {
-          const refBase = await loadRefBase(majority);
-          const tssTuples = columnsToTuples(refBase.tss);
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const gtars = await import('@databio/gtars') as any;
-          const tssRs = new gtars.RegionSet(tssTuples);
-          const tssIndex = new gtars.TssIndex(tssRs);
+          const { tssIndex } = await loadGenes(majority);
 
           tssHist = [];
           for (let i = 0; i < regionSets.length; i++) {
@@ -318,35 +292,18 @@ export function FileComparison() {
               });
             }
           }
-
-          try { tssIndex.free?.(); } catch { /* */ }
-          try { tssRs.free?.(); } catch { /* */ }
-        } catch { /* ref data or WASM unavailable */ }
+        } catch { /* gene file unavailable */ }
       }
 
       // Compute per-file partitions (requires gene model)
       type FilePartitions = { fileName: string; partitions: Record<string, number> };
       let filePartitions: FilePartitions[] | null = null;
-      if (Object.keys(chromSizes).length > 0) {
+      if (isReferenceGenome(majority)) {
         try {
-          const refGM = await loadRefGeneModel(majority);
-          const gtars = await import('@databio/gtars') as any;
-
-          const genesTuples = columnsToStrandedTuples(refGM.genes);
-          const exonsTuples = columnsToTuples(refGM.exons);
-          const threeUtrTuples = columnsToTuples(refGM.threeUtr);
-          const fiveUtrTuples = columnsToTuples(refGM.fiveUtr);
-
-          const geneModel = new gtars.GeneModel(
-            genesTuples, exonsTuples, threeUtrTuples, fiveUtrTuples,
-          );
-          const partitionList = gtars.PartitionList.fromGeneModel(
-            geneModel, 200, 2000, chromSizes,
-          );
-
+          const { partitionList } = await loadGenes(majority);
           filePartitions = [];
           for (let i = 0; i < regionSets.length; i++) {
-            const result = gtars.calcPartitions(regionSets[i], partitionList, false) as {
+            const result = calcPartitions(regionSets[i], partitionList, false) as {
               partitions: { name: string; count: number }[];
               total: number;
             } | null;
@@ -358,10 +315,7 @@ export function FileComparison() {
               filePartitions.push({ fileName: fileNames[i], partitions: pcts });
             }
           }
-
-          try { partitionList.free?.(); } catch { /* */ }
-          try { geneModel.free?.(); } catch { /* */ }
-        } catch { /* gene model unavailable */ }
+        } catch { /* gene file unavailable */ }
       }
 
       if (!cancelledRef.current) {
@@ -385,7 +339,6 @@ export function FileComparison() {
         fileNames: cached.fileNames,
         result: cached.result,
       });
-      if (cached.chromSizes) chromSizesRef.current = cached.chromSizes;
       if (cached.genomeResults) setGenomeResults(cached.genomeResults);
       if (cached.majorityGenome) setMajorityGenome(cached.majorityGenome);
       if (cached.genomeDefaulted != null) setGenomeDefaulted(cached.genomeDefaulted);
@@ -419,7 +372,6 @@ export function FileComparison() {
       setCached({
         fileNames: state.fileNames,
         result: state.result,
-        chromSizes: chromSizesRef.current,
         genomeResults,
         majorityGenome,
         genomeDefaulted,
@@ -443,19 +395,20 @@ export function FileComparison() {
     const allNames = fileStats.map((f) => f.fileName);
     const sel = allNames.filter((n) => selectedFiles.has(n));
     const selIndices = sel.map((n) => allNames.indexOf(n));
+    const chromSizes = chromSizesFor(majorityGenome);
     const out: PlotSlot[] = [];
 
     // Positional: filter bins to selected files
     if (sel.length >= 1) {
       const filtBins = positionalBins.filter((b) => selectedFiles.has(b.fileName));
-      const posPlot = positionalHeatmapSlot(filtBins, sel, chromSizesRef.current);
+      const posPlot = positionalHeatmapSlot(filtBins, sel, chromSizes);
       if (posPlot) out.push(posPlot);
     }
 
     // Regions per chromosome: bar chart with IQR
     if (sel.length >= 2) {
       const filtChrCounts = chrCounts.filter((d) => selectedFiles.has(d.fileName));
-      const barPlot = chrRegionBarSlot(filtChrCounts, sel, chromSizesRef.current);
+      const barPlot = chrRegionBarSlot(filtChrCounts, sel, chromSizes);
       if (barPlot) out.push(barPlot);
     }
 
@@ -480,7 +433,7 @@ export function FileComparison() {
     }
 
     return out;
-  }, [state.phase, state.result, selectedFiles]);
+  }, [state.phase, state.result, selectedFiles, majorityGenome]);
 
   const plots = useMemo<PlotSlot[]>(
     () => [...consensusPlots, ...selectionPlots],

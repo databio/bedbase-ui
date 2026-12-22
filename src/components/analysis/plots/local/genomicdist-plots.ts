@@ -205,8 +205,8 @@ export function neighborDistanceSlot(distances: number[]): PlotSlot | null {
  * Bins into 100 bins centered at TSS (0).
  * Matches the old "Distance Relative to TSS" layered Vega-Lite spec.
  */
-export function tssDistanceSlot(featureDistances: (number | null)[]): PlotSlot | null {
-  const valid = featureDistances.filter((v): v is number => v !== null);
+export function tssDistanceSlot(featureDistances: (number | undefined)[]): PlotSlot | null {
+  const valid = featureDistances.filter((v) => v != null);
   if (valid.length === 0) return null;
 
   // Bin from -100kb to +100kb into 100 bins

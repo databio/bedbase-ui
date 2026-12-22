@@ -10,19 +10,10 @@ export const EXAMPLE_QUERIES = ['K562 CTCF', 'ENCODE DNase-seq', 'H3K27ac ChIP-s
 /** Example BEDset search queries shown on the hub when in BEDset mode. */
 export const EXAMPLE_BEDSET_QUERIES = ['ENCODE', 'K562'];
 
-// --- Refgenie seqcol API ---
-
-/** Base URL for the refgenie / seqcol API. */
-export const SEQCOL_API = 'https://api.refgenie.org';
+// --- Files ---
 
 /**
- * Known seqcol digests for common genomes.
- * Avoids a round-trip to /v4/genomes for the most common cases.
+ * Public storage of the BED files. Downloads through the API count as a file
+ * download in the usage numbers, so the browser does not use it for plots.
  */
-export const GENOME_SEQCOL_DIGESTS: Record<string, string> = {
-  hg38: 'EiFob05aCWgVU_B_Ae0cypnQut3cxUP1',
-  hg19: 'ThZcNYiLuWWL86NdJ8dvvJG15K9mW3Fo',
-};
-
-/** Matches primary assembly chromosomes (chr1-22, chrX, chrY, chrM). */
-export const PRIMARY_CHROM_RE = /^chr([1-9]|1[0-9]|2[0-2]|X|Y|M)$/;
+export const BED_FILE_HOST = 'https://data2.bedbase.org/';
