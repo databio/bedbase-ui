@@ -1,86 +1,45 @@
 import { useState, useEffect, useMemo } from 'react';
-import type { RefGenomicDistResult, BedAnalysis } from '../../lib/bed-analysis';
+import type { RegionSet } from '@databio/gtars';
 import { computeRefGenomicdist } from '../../lib/bed-analysis';
 import type { PlotSlot } from '../../lib/plot-specs';
-import { tssDistanceSlot, partitionsSlot, expectedPartitionsSlot } from './plots/local/genomicdist-plots';
-import { useFile } from '../../contexts/file-context';
-import { useAnalyzeGenome } from '../../queries/use-analyze-genome';
+import { isReferenceGenome } from '../../lib/reference-data';
+import { genePlotSlots } from './plots/local/plot-slots';
 
 /**
- * Hook that detects the genome, fetches ref data, computes ref-dependent
- * genomicdist results, and returns PlotSlot[] to merge into the main gallery.
+ * Hook that computes the plots that need the genes of the reference genome.
+ *
+ * @param regionSet - regions with the sequence names of the reference genome
+ * @param genome - the genome of these regions
  */
-export function useRefGenomicDistPlots(analysis: BedAnalysis): {
-  plots: PlotSlot[];
-  loading: boolean;
-} {
-  const { regionSet } = useFile();
-
-  // --- Genome detection (same cached hook as LocalHeader) ---
-  const bedFileData = useMemo(() => {
-    if (analysis.chromosomeStats.length === 0) return undefined;
-    const d: Record<string, number> = {};
-    for (const row of analysis.chromosomeStats) d[row.chromosome] = row.end;
-    return d;
-  }, [analysis.chromosomeStats]);
-
-  const { data: genomeStats } = useAnalyzeGenome(bedFileData);
-
-  const detectedGenome = useMemo(() => {
-    if (!genomeStats?.compared_genome) return null;
-    const sorted = [...genomeStats.compared_genome].sort(
-      (a, b) => a.tier_ranking - b.tier_ranking || b.xs - a.xs,
-    );
-    const top = sorted[0]?.compared_genome;
-    if (top?.includes('hg38') || top?.includes('GRCh38')) return 'hg38';
-    if (top?.includes('hg19') || top?.includes('GRCh37')) return 'hg19';
-    return null;
-  }, [genomeStats]);
-
-  // --- Ref-dependent computation ---
-  const [refResult, setRefResult] = useState<RefGenomicDistResult | null>(null);
-  const [refLoading, setRefLoading] = useState(false);
+export function useRefGenomicDistPlots(
+  regionSet: RegionSet | null,
+  genome: string | null,
+): { plots: PlotSlot[]; loading: boolean } {
+  // Kept together with its region set, so that plots never show for another file
+  const [done, setDone] = useState<{ regionSet: RegionSet; plots: PlotSlot[] } | null>(null);
 
   useEffect(() => {
-    if (!regionSet || !detectedGenome) return;
-    let cancelled = false;
+    if (!regionSet || !isReferenceGenome(genome)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
 
-    setRefLoading(true);
-
-    computeRefGenomicdist(regionSet, detectedGenome)
-      .then((result) => {
-        if (!cancelled) setRefResult(result);
-      })
-      .catch(() => {
-        // Silently fail — plots just won't appear
-      })
-      .finally(() => {
-        if (!cancelled) setRefLoading(false);
+    computeRefGenomicdist(regionSet, genome, signal)
+      .then((result) => (result ? genePlotSlots(result) : []))
+      // Plots that cannot be computed do not appear
+      .catch(() => [])
+      .then((plots) => {
+        if (!signal.aborted) setDone({ regionSet, plots });
       });
 
-    return () => { cancelled = true; };
-  }, [regionSet, detectedGenome]);
+    return () => controller.abort();
+  }, [regionSet, genome]);
 
-  // --- Build plot slots from ref results ---
-  const plots = useMemo<PlotSlot[]>(() => {
-    if (!refResult) return [];
-    const slots: PlotSlot[] = [];
-
-    const tss = tssDistanceSlot(refResult.featureDistances);
-    if (tss) slots.push(tss);
-
-    if (refResult.partitions) {
-      const p = partitionsSlot(refResult.partitions.partitions);
-      if (p) slots.push(p);
-    }
-
-    if (refResult.expectedPartitions) {
-      const ep = expectedPartitionsSlot(refResult.expectedPartitions);
-      if (ep) slots.push(ep);
-    }
-
-    return slots;
-  }, [refResult]);
-
-  return { plots, loading: refLoading };
+  const current = done?.regionSet === regionSet ? done : null;
+  return useMemo(
+    () => ({
+      plots: current?.plots ?? [],
+      loading: !!regionSet && isReferenceGenome(genome) && !current,
+    }),
+    [current, regionSet, genome],
+  );
 }

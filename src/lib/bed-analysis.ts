@@ -1,8 +1,14 @@
-import type { RegionSet, ChromosomeStatistics } from '@databio/gtars';
+import {
+  calcExpectedPartitions,
+  calcPartitions,
+  type ChromosomeStatistics,
+  type RegionSet,
+} from '@databio/gtars';
 import type { components } from '../bedbase-types';
 import type { PlotSlot } from './plot-specs';
 import { fileModelToUrl, fileModelToPlotSlot } from './file-model-utils';
 import { compressedDistributionSlots, type CompressedDistributions } from '../components/analysis/plots/server/compressed-plots';
+import { chromSizesFor, loadGenes, type ReferenceGenome } from './reference-data';
 
 type BedMetadataAll = components['schemas']['BedMetadataAll'];
 
@@ -47,11 +53,10 @@ export type ExpectedPartitionRow = {
 };
 
 export type RefGenomicDistResult = {
-  genome: string;
-  tssDistances: (number | null)[];
-  featureDistances: (number | null)[];
-  partitions: { partitions: PartitionRow[]; total: number } | null;
-  expectedPartitions: ExpectedPartitionRow[] | null;
+  /** Undefined for a region on a chromosome without genes */
+  featureDistances: (number | undefined)[];
+  partitions: { partitions: PartitionRow[]; total: number };
+  expectedPartitions: ExpectedPartitionRow[];
 };
 
 export type BedAnalysis = {
@@ -103,6 +108,12 @@ export type BedAnalysis = {
     threeUtr: number;
   };
 
+  // Saved region counts per partition (database only)
+  partitionCounts?: PartitionRow[];
+
+  // The BED file to download for plots (database only)
+  bedFile?: { path: string; size?: number };
+
   // Table data
   chromosomeStats: ChromosomeRow[];
 
@@ -144,14 +155,9 @@ export function fromApiResponse(data: BedMetadataAll): BedAnalysis {
     serverPlots.push(...compressedDistributionSlots(distributions));
   } else if (plots) {
     const plotEntries: [string, string][] = [
-      ['chrombins', 'Chromosome bins'],
+      // The browser draws all other plots itself
       ['gccontent', 'GC content'],
-      ['partitions', 'Partitions'],
-      ['cumulative_partitions', 'Cumulative partitions'],
-      ['widths_histogram', 'Region widths'],
-      ['neighbor_distances', 'Neighbor distances'],
       ['open_chromatin', 'Open chromatin'],
-      ['tss_distance', 'TSS distance'],
     ];
     for (const [key, title] of plotEntries) {
       const fm = plots[key as keyof typeof plots];
@@ -176,6 +182,20 @@ export function fromApiResponse(data: BedMetadataAll): BedAnalysis {
         fiveUtr: stats?.fiveutr_percentage ?? 0,
         threeUtr: stats?.threeutr_percentage ?? 0,
       }
+    : undefined;
+
+  // Same names and order as gtars gives them
+  const savedCounts: [string, number | null | undefined][] = [
+    ['promoterCore', stats?.promotercore_frequency],
+    ['promoterProx', stats?.promoterprox_frequency],
+    ['threeUTR', stats?.threeutr_frequency],
+    ['fiveUTR', stats?.fiveutr_frequency],
+    ['exon', stats?.exon_frequency],
+    ['intron', stats?.intron_frequency],
+    ['intergenic', stats?.intergenic_frequency],
+  ];
+  const partitionCounts = savedCounts.some(([, count]) => count)
+    ? savedCounts.map(([name, count]) => ({ name, count: count ?? 0 }))
     : undefined;
 
   // Build bedsets
@@ -219,6 +239,10 @@ export function fromApiResponse(data: BedMetadataAll): BedAnalysis {
         ? { description: nonEmpty(data.description) }
         : undefined,
     genomicFeatures,
+    partitionCounts,
+    bedFile: files?.bed_file
+      ? { path: files.bed_file.path, size: files.bed_file.size ?? undefined }
+      : undefined,
     chromosomeStats: [],
     plots: {},
     serverPlots: serverPlots.length > 0 ? serverPlots : undefined,
@@ -240,14 +264,23 @@ export function fromApiResponse(data: BedMetadataAll): BedAnalysis {
  * Build a BedAnalysis from a RegionSet in steps, yielding between each
  * so the browser can repaint and update a progress bar.
  *
- * @param onProgress - called with 0–1 between steps
+ * @param options.genome - genome of the region set, if known. Its names must be
+ *   the reference names. Region distribution bins then follow the chromosome sizes.
+ * @param options.onProgress - called with 0–1 between steps
+ * @param options.signal - stops the work between steps
  */
 export async function fromRegionSet(
   rs: RegionSet,
   file: File,
   parseTime: number | null,
-  onProgress?: (p: number) => void,
+  options: {
+    genome?: string;
+    onProgress?: (p: number) => void;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<BedAnalysis> {
+  const { genome, onProgress, signal } = options;
+
   // Step 1: basic stats + classify (~instant)
   const classify = rs.classify;
   const summary = {
@@ -258,7 +291,7 @@ export async function fromRegionSet(
     bedCompliance: classify?.bed_compliance ?? null,
   };
   onProgress?.(0.2);
-  await yieldToMain();
+  await yieldToMain(signal);
 
   // Step 2: chromosome statistics (~heavy)
   const chromosomeStats: ChromosomeRow[] = [];
@@ -287,17 +320,15 @@ export async function fromRegionSet(
     );
   }
   onProgress?.(0.7);
-  await yieldToMain();
+  await yieldToMain(signal);
 
   // Step 3: region distribution (~heavy)
-  // TODO: pass chromSizes here once genome detection is wired into the single-file
-  // upload flow. Without chrom_sizes, bin width is derived from the BED file's max
-  // observed coordinate — outputs won't align with server-stored distributions.
-  // The updated WASM signature is regionDistribution(n_bins, chrom_sizes) and will
-  // take effect once @databio/gtars is republished with the new types.
-  const regionDistribution = (rs.regionDistribution(REGION_DIST_BINS) as DistributionPoint[]) ?? [];
+  // The genome of an upload is not known yet at this point. The bins then follow
+  // the largest position in the file.
+  const regionDistribution =
+    (rs.regionDistribution(REGION_DIST_BINS, chromSizesFor(genome)) as DistributionPoint[]) ?? [];
   onProgress?.(0.85);
-  await yieldToMain();
+  await yieldToMain(signal);
 
   // Step 4: genomicdist functions (local WASM only — types not in npm package yet)
   let genomicdist: GenomicDistResult | undefined;
@@ -352,99 +383,39 @@ export async function fromRegionSet(
   };
 }
 
-/** Yield to the main thread so the browser can repaint */
-function yieldToMain(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+/** Let the browser repaint. Throws if the work was cancelled. */
+async function yieldToMain(signal?: AbortSignal): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  signal?.throwIfAborted();
 }
 
-// --- Reference-data-dependent genomicdist computation ---
-
-import {
-  loadRefBase,
-  loadRefGeneModel,
-  columnsToTuples,
-  columnsToStrandedTuples,
-} from './reference-data';
-
 /**
- * Compute genomicdist results that require reference annotation data
- * (TSS distances, partitions, expected partitions).
+ * Compute the results that need genes: TSS distances, partitions, and expected
+ * against observed partitions.
  *
- * Called after genome detection identifies the assembly.
+ * The region set must use the names of the reference genome. Returns null if
+ * fewer than half of its regions are on a chromosome with genes. Then the genome
+ * or the names are wrong, and nearly every region would count as intergenic.
  */
 export async function computeRefGenomicdist(
   rs: RegionSet,
-  genome: string,
-): Promise<RefGenomicDistResult> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const rsAny = rs as any;
+  genome: ReferenceGenome,
+  signal?: AbortSignal,
+): Promise<RefGenomicDistResult | null> {
+  const { partitionList, tssIndex } = await loadGenes(genome);
+  await yieldToMain(signal);
 
-  // --- TSS distances (base file only, ~160 KB) ---
-  const refBase = await loadRefBase(genome);
+  const featureDistances = tssIndex.calcFeatureDistances(rs) as (number | undefined)[];
+  const onKnownChromosome = featureDistances.filter((d) => d != null).length;
+  if (onKnownChromosome < featureDistances.length / 2) return null;
+  await yieldToMain(signal);
 
-  const tssTuples = columnsToTuples(refBase.tss);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { RegionSet: RS, TssIndex } = await import('@databio/gtars') as any;
-  const tssRs = new RS(tssTuples);
-  const tssIndex = new TssIndex(tssRs);
+  const partitions = calcPartitions(rs, partitionList, false) as RefGenomicDistResult['partitions'];
+  await yieldToMain(signal);
 
-  const tssDistances = tssIndex.calcTssDistances(rs) as (number | null)[];
-  const featureDistances = tssIndex.calcFeatureDistances(rs) as (number | null)[];
+  const expectedPartitions = calcExpectedPartitions(
+    rs, partitionList, chromSizesFor(genome), false,
+  ) as ExpectedPartitionRow[];
 
-  try { tssIndex.free?.(); } catch { /* */ }
-  try { tssRs.free?.(); } catch { /* */ }
-
-  await yieldToMain();
-
-  // --- Partitions (gene model file, ~2.9 MB) ---
-  let partitions: RefGenomicDistResult['partitions'] = null;
-  let expectedPartitions: RefGenomicDistResult['expectedPartitions'] = null;
-
-  try {
-    const refGM = await loadRefGeneModel(genome);
-
-    const genesTuples = columnsToStrandedTuples(refGM.genes);
-    const exonsTuples = columnsToTuples(refGM.exons);
-    const threeUtrTuples = columnsToTuples(refGM.threeUtr);
-    const fiveUtrTuples = columnsToTuples(refGM.fiveUtr);
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const gtars = await import('@databio/gtars') as any;
-    const geneModel = new gtars.GeneModel(
-      genesTuples, exonsTuples, threeUtrTuples, fiveUtrTuples,
-    );
-    const partitionList = gtars.PartitionList.fromGeneModel(
-      geneModel, 200, 2000, refBase.chromSizes,
-    );
-
-    await yieldToMain();
-
-    partitions = rsAny.constructor?.calcPartitions
-      ? gtars.calcPartitions(rs, partitionList, false)
-      : null;
-
-    // If calcPartitions isn't a free function, try direct call
-    if (!partitions) {
-      partitions = gtars.calcPartitions(rs, partitionList, false);
-    }
-
-    await yieldToMain();
-
-    expectedPartitions = gtars.calcExpectedPartitions(
-      rs, partitionList, refBase.chromSizes, false,
-    ) as ExpectedPartitionRow[] | null;
-
-    try { partitionList.free?.(); } catch { /* */ }
-    try { geneModel.free?.(); } catch { /* */ }
-  } catch {
-    /* gene model fetch or partition computation failed */
-  }
-
-  return {
-    genome,
-    tssDistances,
-    featureDistances,
-    partitions,
-    expectedPartitions,
-  };
+  return { featureDistances, partitions, expectedPartitions };
 }

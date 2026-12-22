@@ -5,6 +5,9 @@ import init from '@databio/gtars';
 import './app.css';
 import 'devicon/devicon.min.css';
 import { App } from './pages/app';
+import { watchForVisitor } from './lib/visitor';
+
+watchForVisitor();
 
 // Initialize gtars WASM before React mounts
 await init();

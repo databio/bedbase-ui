@@ -4,7 +4,6 @@ import type { MultiFileResult, PerFileGenomeResult } from '../lib/multi-file-ana
 type CachedComparison = {
   fileNames: string[];
   result: MultiFileResult;
-  chromSizes?: Record<string, number>;
   genomeResults?: PerFileGenomeResult[];
   majorityGenome?: string;
   genomeDefaulted?: boolean;

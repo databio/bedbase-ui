@@ -1,13 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Loader2, AlertCircle, Search, Copy, Check, Dna, ScatterChart } from 'lucide-react';
 import { Breadcrumb } from '../shared/breadcrumb';
 import { useFile } from '../../contexts/file-context';
 import { useTab } from '../../contexts/tab-context';
 import { fromApiResponse, type BedAnalysis } from '../../lib/bed-analysis';
-import type { PlotSlot } from '../../lib/plot-specs';
-import { regionDistributionSlot } from './plots/local/region-distribution';
-import { widthsHistogramSlot, neighborDistanceSlot } from './plots/local/genomicdist-plots';
-import { chromosomeBarSlot } from './plots/local/chromosome-bar';
+import { regionPlotSlots } from './plots/local/plot-slots';
 import { useBedMetadata } from '../../queries/use-bed-metadata';
 import { useGenomeStats } from '../../queries/use-genome-stats';
 import { useAnalyzeGenome } from '../../queries/use-analyze-genome';
@@ -17,6 +14,7 @@ import { PlotGallery } from './plot-gallery';
 import { SimilarFiles } from './similar-files';
 import { BedsetMemberships } from './bedset-memberships';
 import { useRefGenomicDistPlots } from './genomicdist-debug';
+import { useDatabasePlots } from './use-database-plots';
 import { ActionBar } from './action-bar';
 import { GenomeCompatModal } from './genome-compat-modal';
 import { KvTable, type KvRow } from '../shared/kv-table';
@@ -346,40 +344,78 @@ function AnalysisHeader({ analysis }: { analysis: BedAnalysis }) {
   return <DatabaseHeader analysis={analysis} />;
 }
 
-// --- Build plot slots from analysis data ---
+// --- Plots ---
 
-function buildPlotSlots(analysis: BedAnalysis): PlotSlot[] {
-  const slots: PlotSlot[] = [];
+function PlotsHeading() {
+  return (
+    <h3 className="text-sm font-semibold text-base-content/50 uppercase tracking-wide">
+      Plots
+    </h3>
+  );
+}
 
-  // WASM-computed plots
-  if (analysis.plots.regionDistribution) {
-    const slot = regionDistributionSlot(analysis.plots.regionDistribution);
-    if (slot) slots.push(slot);
-  }
+function PlotsBusy({ children }: { children: ReactNode }) {
+  return (
+    <p className="text-xs text-base-content/40 flex items-center gap-1.5 px-1">
+      <Loader2 size={12} className="animate-spin" />
+      {children}
+    </p>
+  );
+}
 
-  // Chromosome region counts
-  if (analysis.chromosomeStats.length > 0) {
-    const chrSlot = chromosomeBarSlot(analysis.chromosomeStats);
-    if (chrSlot) slots.push(chrSlot);
-  }
+function LocalPlots({ analysis }: { analysis: BedAnalysis }) {
+  const { refRegionSet, genome } = useFile();
+  const { plots: refPlots, loading } = useRefGenomicDistPlots(refRegionSet, genome);
+  const plots = useMemo(() => [...regionPlotSlots(analysis), ...refPlots], [analysis, refPlots]);
 
-  // Genomicdist plots (no ref data needed)
-  if (analysis.genomicdist) {
-    const wSlot = widthsHistogramSlot(analysis.genomicdist.widths);
-    if (wSlot) slots.push(wSlot);
+  if (plots.length === 0 && !loading) return null;
+  return (
+    <div className="space-y-2">
+      <PlotsHeading />
+      <PlotGallery plots={plots} />
+      {loading && <PlotsBusy>Loading reference plots...</PlotsBusy>}
+    </div>
+  );
+}
 
-    if (analysis.genomicdist.neighborDistances) {
-      const nSlot = neighborDistanceSlot(analysis.genomicdist.neighborDistances);
-      if (nSlot) slots.push(nSlot);
-    }
-  }
+/** True once the element has been on the screen, or within 400 px of it. */
+function useNearScreen(ref: RefObject<Element | null>): boolean {
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    if (!ref.current || near) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => entry.isIntersecting && setNear(true),
+      { rootMargin: '400px' },
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [ref, near]);
+  return near;
+}
 
-  // Server image plots
-  if (analysis.serverPlots) {
-    slots.push(...analysis.serverPlots);
-  }
+function DatabasePlots({ analysis }: { analysis: BedAnalysis }) {
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const nearScreen = useNearScreen(sectionRef);
+  const { plots, status, draw } = useDatabasePlots(analysis, nearScreen);
+  const size = analysis.bedFile?.size;
 
-  return slots;
+  if (plots.length === 0 && status === 'done') return null;
+  return (
+    <div ref={sectionRef} className="space-y-2">
+      <PlotsHeading />
+      <PlotGallery plots={plots} />
+      {status === 'drawing' && <PlotsBusy>Drawing plots...</PlotsBusy>}
+      {status === 'failed' && (
+        <p className="text-sm text-error">The plots could not be drawn. A download may have failed.</p>
+      )}
+      {(status === 'waiting' || status === 'failed') && (
+        <button onClick={draw} className="btn btn-sm btn-outline">
+          {status === 'failed' ? 'Try again' : 'Draw plots'}
+          {size != null && ` (downloads ${formatBytes(size)})`}
+        </button>
+      )}
+    </div>
+  );
 }
 
 // --- Upload analysis view ---
@@ -481,25 +517,15 @@ function DatabaseAnalysis({ bedId }: { bedId: string }) {
 
   if (!analysis) return <AnalysisEmpty />;
 
-  return <AnalysisPanels analysis={analysis} />;
+  return <AnalysisPanels key={bedId} analysis={analysis} />;
 }
 
 // --- Shared panel layout ---
 
 function AnalysisPanels({ analysis }: { analysis: BedAnalysis }) {
   const { openTab } = useTab();
-  const basePlots = useMemo(() => buildPlotSlots(analysis), [analysis]);
   const isLocal = analysis.source === 'local';
   const isDatabase = analysis.source === 'database';
-
-  // Ref-dependent plots (local only — hook is safe to call unconditionally)
-  const { plots: refPlots, loading: refPlotsLoading } = useRefGenomicDistPlots(analysis);
-
-  // Merge all plots into one gallery
-  const allPlots = useMemo(() => {
-    if (!isLocal) return basePlots;
-    return [...basePlots, ...refPlots];
-  }, [basePlots, refPlots, isLocal]);
 
   const pageTitle = analysis.fileName
     ? `${analysis.fileName} — BEDbase`
@@ -518,20 +544,7 @@ function AnalysisPanels({ analysis }: { analysis: BedAnalysis }) {
       <div className="space-y-6">
       <AnalysisHeader analysis={analysis} />
 
-      {(allPlots.length > 0 || (isLocal && refPlotsLoading)) && (
-        <div className="space-y-2">
-          <h3 className="text-sm font-semibold text-base-content/50 uppercase tracking-wide">
-            Plots
-          </h3>
-          {allPlots.length > 0 && <PlotGallery plots={allPlots} />}
-          {isLocal && refPlotsLoading && (
-            <p className="text-xs text-base-content/40 flex items-center gap-1.5 px-1">
-              <Loader2 size={12} className="animate-spin" />
-              Loading reference plots...
-            </p>
-          )}
-        </div>
-      )}
+      {isLocal ? <LocalPlots analysis={analysis} /> : <DatabasePlots analysis={analysis} />}
 
       {analysis.chromosomeStats.length > 0 && (
         <ChromosomeStats rows={analysis.chromosomeStats} fileName={analysis.fileName ?? 'regions'} />
